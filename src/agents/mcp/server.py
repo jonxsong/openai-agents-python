@@ -1406,6 +1406,9 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                     )
                 )
                 self.server_initialize_result = await session.initialize()
+            if not self.cache_tools_list:
+                # Validation must wait for schemas from the new session.
+                self.invalidate_tools_cache()
             self.session = session
             connection_succeeded = True
         except BaseException as e:

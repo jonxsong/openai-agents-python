@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sys
+from pathlib import Path
 
 
 def send(message: dict[str, object]) -> None:
@@ -10,6 +11,11 @@ def send(message: dict[str, object]) -> None:
 
 
 def main() -> None:
+    required_arg = Path(sys.argv[1]).read_text(encoding="utf-8") if len(sys.argv) > 1 else None
+    schema: dict[str, object] = {"type": "object", "properties": {}}
+    if required_arg:
+        schema["properties"] = {required_arg: {"type": "string"}}
+        schema["required"] = [required_arg]
     for line in sys.stdin:
         message = json.loads(line)
         request_id = message.get("id")
@@ -45,7 +51,7 @@ def main() -> None:
                         "tools": [
                             {
                                 "name": "legacy_tool",
-                                "inputSchema": {"type": "object", "properties": {}},
+                                "inputSchema": schema,
                             }
                         ]
                     },
@@ -57,7 +63,7 @@ def main() -> None:
                     "jsonrpc": "2.0",
                     "id": request_id,
                     "result": {
-                        "content": [{"type": "text", "text": "legacy-result"}],
+                        "content": [{"type": "text", "text": required_arg or "legacy-result"}],
                         "isError": False,
                     },
                 }
