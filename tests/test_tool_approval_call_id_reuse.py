@@ -70,7 +70,7 @@ from agents.run_internal.tool_planning import (
 )
 from agents.run_state import RunState
 from agents.stream_events import RunItemStreamEvent
-from agents.testing import ScriptedModel
+from agents.testing import ScriptedModel, assistant_message, function_call
 from agents.tool import Tool
 from agents.tool_context import ToolContext
 from tests.model_test_helpers import get_exact_output_stream_step
@@ -1054,6 +1054,130 @@ async def test_resume_keeps_sibling_approvals_with_the_same_local_call_id(
         assert sorted(i.agent.name for i in result.interruptions) == owners[approved_count:]
         assert sorted(executed) == owners[:approved_count]
         assert result.final_output == ("done" if approved_count == len(owners) else None)
+
+
+async def test_resume_without_decisions_preserves_nested_and_parent_approval_order() -> None:
+    @tool(needs_approval=True)
+    async def confirm() -> str:
+        return "confirmed"
+
+    child = Agent(
+        name="child",
+        model=ScriptedModel([[function_call("confirm", {}, call_id="child-confirm")]]),
+        tools=[confirm],
+    )
+    parent = Agent(
+        name="parent",
+        model=ScriptedModel(
+            [
+                [
+                    function_call("delegate", {"input": "go"}, call_id="delegate"),
+                    function_call("confirm", {}, call_id="parent-confirm"),
+                ]
+            ]
+        ),
+        tools=[child.as_tool(tool_name="delegate", tool_description="Run the child."), confirm],
+    )
+    config = RunConfig(tracing_disabled=True)
+    first = await Runner.run(parent, "go", run_config=config)
+    assert [item.agent.name for item in first.interruptions] == ["child", "parent"]
+    restored = await RunState.from_json(parent, first.to_state().to_json())
+    second = await Runner.run(parent, restored, run_config=config)
+    assert [item.agent.name for item in second.interruptions] == ["child", "parent"]
+
+
+@pytest.mark.parametrize("mode", ["non_streamed", "streamed"])
+async def test_partial_rejection_replaces_pending_approvals_from_the_resumed_child(
+    mode: Literal["non_streamed", "streamed"],
+) -> None:
+    executed: list[str] = []
+
+    @tool(needs_approval=True)
+    async def alpha() -> str:
+        executed.append("alpha")
+        return "alpha"
+
+    @tool(needs_approval=True)
+    async def beta(owner: str) -> str:
+        executed.append(owner)
+        return owner
+
+    branch_model = ScriptedModel(
+        [
+            [
+                function_call("alpha", {}, call_id="alpha"),
+                function_call("beta", {"owner": "branch"}, call_id="beta"),
+            ],
+            [assistant_message("branch completed")],
+        ]
+    )
+    branch = Agent(name="branch", model=branch_model, tools=[alpha, beta])
+    middle = Agent(
+        name="middle",
+        tools=[branch.as_tool(tool_name="branch", tool_description="Run the inner branch.")],
+        model=ScriptedModel(
+            [
+                [function_call("branch", {"input": "go"}, call_id="branch")],
+                [assistant_message("middle completed")],
+            ]
+        ),
+    )
+    sibling = Agent(
+        name="sibling",
+        tools=[beta],
+        model=ScriptedModel(
+            [
+                [function_call("beta", {"owner": "sibling"}, call_id="beta")],
+                [assistant_message("sibling completed")],
+            ]
+        ),
+    )
+    parent = Agent(
+        name="parent",
+        tools=[
+            middle.as_tool(tool_name="middle", tool_description="Run the first branch."),
+            sibling.as_tool(tool_name="sibling", tool_description="Run the other branch."),
+        ],
+        model=ScriptedModel(
+            [
+                [
+                    function_call("middle", {"input": "go"}, call_id="middle"),
+                    function_call("sibling", {"input": "go"}, call_id="sibling"),
+                ],
+                [assistant_message("finished")],
+            ]
+        ),
+    )
+    config = RunConfig(tracing_disabled=True)
+    result = await _run(parent, "go", run_config=config, mode=mode)
+    assert sorted((item.agent.name, item.tool_name) for item in result.interruptions) == [
+        ("branch", "alpha"),
+        ("branch", "beta"),
+        ("sibling", "beta"),
+    ]
+    state = await RunState.from_json(parent, result.to_state().to_json())
+    state.reject(next(item for item in state.get_interruptions() if item.tool_name == "alpha"))
+    result = await _run(parent, state, run_config=config, mode=mode)
+    assert sorted((item.agent.name, item.tool_name) for item in result.interruptions) == [
+        ("branch", "beta"),
+        ("sibling", "beta"),
+    ]
+    assert executed == []
+
+    state = await RunState.from_json(parent, result.to_state().to_json())
+    state.approve(next(item for item in state.get_interruptions() if item.agent.name == "branch"))
+    result = await _run(parent, state, run_config=config, mode=mode)
+    assert [(item.agent.name, item.tool_name) for item in result.interruptions] == [
+        ("sibling", "beta")
+    ]
+    assert executed == ["branch"]
+
+    state = result.to_state()
+    state.approve(state.get_interruptions()[0])
+    result = await _run(parent, state, run_config=config, mode=mode)
+    assert result.final_output == "finished"
+    assert result.interruptions == []
+    assert executed == ["branch", "sibling"]
 
 
 @pytest.mark.asyncio
