@@ -337,9 +337,14 @@ async def test_falsy_input_guardrail_exception_is_surfaced_after_stream() -> Non
 
 
 @pytest.mark.asyncio
-async def test_cancel_with_pending_parallel_input_guardrail_finishes_cleanup() -> None:
+@pytest.mark.parametrize("repeat_cancel", [False, True], ids=["once", "during-cleanup"])
+async def test_cancel_with_pending_parallel_input_guardrail_finishes_cleanup(
+    repeat_cancel: bool,
+) -> None:
     guardrail_started = asyncio.Event()
     tool_started = asyncio.Event()
+    disposal_started = asyncio.Event()
+    allow_disposal = asyncio.Event()
     disposed: list[FakeComputer] = []
 
     @input_guardrail
@@ -358,10 +363,15 @@ async def test_cancel_with_pending_parallel_input_guardrail_finishes_cleanup() -
     def create_fake_computer(*, run_context) -> FakeComputer:
         return FakeComputer()
 
+    async def dispose(*, run_context, computer: FakeComputer) -> None:
+        disposal_started.set()
+        await allow_disposal.wait()
+        disposed.append(computer)
+
     computer_tool = ComputerTool(
         computer=ComputerProvider[FakeComputer](
             create=create_fake_computer,
-            dispose=lambda *, run_context, computer: disposed.append(computer),
+            dispose=dispose,
         )
     )
     agent = Agent(
@@ -380,12 +390,17 @@ async def test_cancel_with_pending_parallel_input_guardrail_finishes_cleanup() -
     try:
         await asyncio.wait_for(tool_started.wait(), timeout=2)
         result.cancel()
+        await asyncio.wait_for(disposal_started.wait(), timeout=2)
+        if repeat_cancel:
+            result.cancel()
+        allow_disposal.set()
         await asyncio.wait_for(consumer, timeout=2)
         assert len(disposed) == 1
         events = fetch_events()
         assert events.count("trace_start") == events.count("trace_end") == 1
         assert events.count("span_start") == events.count("span_end")
     finally:
+        allow_disposal.set()
         result.cancel()
         assert result.run_loop_task is not None
         await asyncio.gather(consumer, result.run_loop_task, return_exceptions=True)
