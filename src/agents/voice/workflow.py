@@ -104,10 +104,17 @@ class SingleAgentVoiceWorkflow(VoiceWorkflowBase):
             context=self._context,
         )
 
-        # Stream the text from the result
+        # Stream the text from the result.
+        streamed_text = False
         async for chunk in VoiceWorkflowHelper.stream_text_from(result):
+            if chunk:
+                streamed_text = True
             yield chunk
 
-        # Update the input history and current agent
+        # Update the input history and current agent.
         self._input_history = result.to_input_list()
         self._current_agent = result.last_agent
+
+        final_output = result.final_output
+        if not streamed_text and isinstance(final_output, str) and final_output:
+            yield final_output

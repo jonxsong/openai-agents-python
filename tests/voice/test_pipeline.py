@@ -16,13 +16,16 @@ import numpy.typing as npt
 import pytest
 
 import agents._debug as _debug
-from agents import trace
+from agents import Agent, trace
+from agents.decorators import tool
 from agents.exceptions import UserError
+from agents.testing import ScriptedModel, function_call
 from tests.testing_processor import fetch_events, fetch_ordered_spans, fetch_span_errors
 
 try:
     from agents.voice import (
         AudioInput,
+        SingleAgentVoiceWorkflow,
         StreamedAudioInput,
         StreamedAudioResult,
         STTModelSettings,
@@ -962,6 +965,43 @@ async def test_voicepipeline_run_single_turn() -> None:
         "session_ended",
     ]
     await fake_tts.verify_audio("out_1", audio_chunks[0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["static", "streamed"])
+async def test_voicepipeline_speaks_tool_final_answer(streamed: bool) -> None:
+    answer = "The desk closes at six."
+
+    @tool
+    def lookup_hours() -> str:
+        """Return the help desk hours."""
+        return answer
+
+    agent = Agent(
+        name="Help desk",
+        model=ScriptedModel([[function_call("lookup_hours", {}, call_id="lookup")]]),
+        tools=[lookup_hours],
+        tool_use_behavior="stop_on_first_tool",
+    )
+    transcript = "When do you close?"
+    pcm = b"\x01\x00"
+    tts = ScriptedTTSModel([[pcm]])
+    pipeline = VoicePipeline(
+        workflow=SingleAgentVoiceWorkflow(agent),
+        stt_model=ScriptedSTTModel(transcript, sessions=transcript),
+        tts_model=tts,
+        config=VoicePipelineConfig(tracing_disabled=True),
+    )
+    audio_input = (
+        StreamedAudioInput() if streamed else AudioInput(buffer=np.zeros(4, dtype=np.int16))
+    )
+    result = await pipeline.run(audio_input)
+
+    events, audio = await asyncio.wait_for(extract_events(result), timeout=5)
+
+    assert [call.text for call in tts.calls] == [answer]
+    assert events == ["turn_started", "audio", "turn_ended", "session_ended"]
+    assert audio == [pcm]
 
 
 @pytest.mark.asyncio
